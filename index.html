@@ -52,7 +52,7 @@ input[type=checkbox]{accent-color:var(--azul);width:15px;height:15px}
     <h2>1. Arquivo de origem</h2>
     <div class="drop" id="drop">
       <b>Clique aqui ou arraste o DDD</b>
-      <small>arquivo .xlsx com a aba UN, por exemplo DDD_JULIO_MAI26.xlsx</small>
+      <small>arquivo .xlsx com a aba UN, por exemplo DDD_JULIO_JUN26.xlsx. O mês base é detectado pelo cabeçalho: sempre os últimos 13 meses do arquivo</small>
     </div>
     <input type="file" id="arq" accept=".xlsx" hidden>
     <div class="barra hide" id="wrapBarra"><i id="barra"></i></div>
@@ -155,10 +155,11 @@ async function lerEntrada(file, e) {
 
 // ---------------------------------------------------------------- colunas desejadas
 // A=1 COD.GD | C=3 SETOR | D=4 CIDADE | E=5 BRICK | F=6 MERCADO | G=7 MARCA
-// T..AF=20..32 meses mai/25..mai/26 | AG..AJ=33..36 TRI 25, TRI 26, YTD 25, YTD 26
-var QUER = { 1: -1, 3: 0, 4: 1, 5: 2, 6: 3, 7: 4 };
-for (var c = 20; c <= 32; c++) QUER[c] = 100 + (c - 20);
-QUER[33] = 113; QUER[34] = 114; QUER[35] = 115; QUER[36] = 116;
+// meses e TRI/YTD sao detectados na linha 1 do cabecalho: os cabecalhos de mes
+// vem como serial de data do Excel (ou texto mmm/aa) e os agregados por rotulo.
+// A janela do relatorio e sempre os ultimos 13 meses presentes no arquivo.
+var QUER = null, MESES_SRC = null, ROT_SRC = null;
+var ABREV = ['jan','fev','mar','abr','mai','jun','jul','ago','set','out','nov','dez'];
 
 async function processar(file) {
   var ent = await centralDir(file);
@@ -215,9 +216,69 @@ async function processar(file) {
       if (fim === -1) break;
       var rm = /r="(\d+)"/.exec(txt.slice(p, gt));
       var lin = rm ? parseInt(rm[1], 10) : 0;
-      if (lin > 1) celulas(txt, gt + 1, fim, lin - 2);
+      if (lin === 1) cabecalho(txt, gt + 1, fim);
+      else if (lin > 1) {
+        if (!QUER) throw new Error('linha 1 (cabecalho) nao encontrada na aba UN');
+        celulas(txt, gt + 1, fim, lin - 2);
+      }
       i = fim + 6;
     }
+  }
+
+  function cabecalho(txt, a, b) {
+    var cels = [], i = a;
+    while (i < b) {
+      var p = txt.indexOf('<c r="', i);
+      if (p === -1 || p >= b) break;
+      var j = p + 6, col = 0, ch;
+      while ((ch = txt.charCodeAt(j)) >= 65) { col = col * 26 + (ch - 64); j++; }
+      while (txt.charCodeAt(j) !== 34) j++;
+      var gt = txt.indexOf('>', j);
+      var auto = txt.charCodeAt(gt - 1) === 47;
+      var fim = auto ? gt + 1 : txt.indexOf('</c>', gt) + 4;
+      if (!auto) {
+        var v0 = txt.indexOf('<v>', gt);
+        if (v0 !== -1 && v0 < fim) {
+          cels.push({ col: col, s: txt.slice(p, gt).indexOf('t="s"') !== -1,
+                      raw: txt.slice(v0 + 3, txt.indexOf('</v>', v0)) });
+        }
+      }
+      i = fim;
+    }
+    var meses = [], tri = [], ytd = [];
+    cels.forEach(function (c) {
+      if (c.s) {
+        var t = SS[+c.raw];
+        if (t == null) return;
+        var n = t.replace(/\s+/g, ' ').trim().toUpperCase();
+        var ag = /^(TRI|YTD) (\d{2})$/.exec(n);
+        if (ag) { (ag[1] === 'TRI' ? tri : ytd).push({ col: c.col, ano: +ag[2], rotulo: ag[1] + ' ' + ag[2] }); return; }
+        var mm = /^([A-Z]{3})\/(\d{2})$/.exec(n);
+        if (mm && ABREV.indexOf(mm[1].toLowerCase()) !== -1) {
+          meses.push({ col: c.col, rotulo: mm[1].toLowerCase() + '/' + mm[2] });
+        }
+      } else {
+        var v = +c.raw;                        // serial de data do Excel
+        if (Number.isInteger(v) && v >= 20000 && v <= 80000) {
+          var d = new Date(Date.UTC(1899, 11, 30) + v * 86400000);
+          var aa = String(d.getUTCFullYear() % 100);
+          meses.push({ col: c.col, rotulo: ABREV[d.getUTCMonth()] + '/' + (aa.length < 2 ? '0' + aa : aa) });
+        }
+      }
+    });
+    meses.sort(function (x, y) { return x.col - y.col; });
+    if (meses.length < 13) throw new Error('cabecalho: apenas ' + meses.length + ' colunas de mes reconhecidas na aba UN');
+    if (tri.length < 2 || ytd.length < 2) throw new Error('cabecalho: colunas TRI/YTD nao encontradas na aba UN');
+    tri.sort(function (x, y) { return x.ano - y.ano; });
+    ytd.sort(function (x, y) { return x.ano - y.ano; });
+    var t25 = tri[tri.length - 2], t26 = tri[tri.length - 1];
+    var y25 = ytd[ytd.length - 2], y26 = ytd[ytd.length - 1];
+    var ult13 = meses.slice(-13);
+    QUER = { 1: -1, 3: 0, 4: 1, 5: 2, 6: 3, 7: 4 };
+    ult13.forEach(function (m, k) { QUER[m.col] = 100 + k; });
+    QUER[t25.col] = 113; QUER[t26.col] = 114; QUER[y25.col] = 115; QUER[y26.col] = 116;
+    MESES_SRC = ult13.map(function (m) { return m.rotulo; });
+    ROT_SRC = { tri25: t25.rotulo, tri26: t26.rotulo, ytd25: y25.rotulo, ytd26: y26.rotulo };
   }
 
   function celulas(txt, a, b, li) {
@@ -267,6 +328,7 @@ async function processar(file) {
 
   postMessage({
     tipo: 'pronto', SS: SS, N: N, linhas: maxLinha,
+    meses: MESES_SRC, rot: ROT_SRC,
     gd: gd.buffer, sIdx: sIdx.buffer, nums: nums.buffer
   }, [gd.buffer, sIdx.buffer, nums.buffer]);
 }
@@ -290,13 +352,49 @@ self.onmessage = function (ev) {
 }(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var MESES = ['mai/25','jun/25','jul/25','ago/25','set/25','out/25','nov/25','dez/25',
-               'jan/26','fev/26','mar/26','abr/26','mai/26'];
-  var DADOS_HDR = ['SETOR','CIDADE','BRICK','MERCADO','MARCA']
-      .concat(MESES.map(function (m) { return ' ' + m; }))
-      .concat([' TRI 25',' TRI 26',' Evo. TRI',' YTD 25',' YTD 26',' Evo. YTD']);
-  var CAB = ['Rótulos de Linha'].concat(MESES).concat(
-      ['TRI 25','TRI 26','GAP TRI','Evol TRI Maio','YTD 25','YTD 26','GAP YTD','Evol. YTD']);
+  var NOME_MES = { jan:'Janeiro', fev:'Fevereiro', mar:'Março', abr:'Abril', mai:'Maio', jun:'Junho',
+                   jul:'Julho', ago:'Agosto', set:'Setembro', out:'Outubro', nov:'Novembro', dez:'Dezembro' };
+  var MESES, DADOS_HDR, CAB, DF, DATAFIELDS, PF_NUM, CALC, DEZ_IDX, TAG, ROT;
+
+  // reconstroi tudo que depende da janela de meses. meses: 13 rotulos 'mmm/aa';
+  // rot: rotulos dos agregados do arquivo de origem (ex. TRI 25/TRI 26/YTD 25/YTD 26)
+  function setMeses(meses, rot) {
+    MESES = meses.slice();
+    ROT = rot || { tri25: 'TRI 25', tri26: 'TRI 26', ytd25: 'YTD 25', ytd26: 'YTD 26' };
+    DEZ_IDX = -1;
+    for (var i = 0; i < 13; i++) if (MESES[i].slice(0, 4) === 'dez/') DEZ_IDX = i;
+    var ult = MESES[12];
+    var EVOL = 'Evol TRI ' + NOME_MES[ult.slice(0, 3)];
+    TAG = ult.slice(0, 3).toUpperCase() + ult.slice(4);
+    DADOS_HDR = ['SETOR','CIDADE','BRICK','MERCADO','MARCA']
+        .concat(MESES.map(function (m) { return ' ' + m; }))
+        .concat([' ' + ROT.tri25, ' ' + ROT.tri26, ' Evo. TRI', ' ' + ROT.ytd25, ' ' + ROT.ytd26, ' Evo. YTD']);
+    CAB = ['Rótulos de Linha'].concat(MESES).concat(
+        [ROT.tri25, ROT.tri26, 'GAP TRI', EVOL, ROT.ytd25, ROT.ytd26, 'GAP YTD', 'Evol. YTD']);
+    DF = MESES.map(function (m, k) { return [m, 5 + k, k === DEZ_IDX ? '164' : '3']; }).concat(
+         [[ROT.tri25,18,'3'],[ROT.tri26,19,'3'],['GAP TRI',25,'3'],[EVOL,24,'165'],
+          [ROT.ytd25,21,'3'],[ROT.ytd26,22,'3'],['GAP YTD',27,'3'],['Evol. YTD',26,'165']]);
+    DATAFIELDS = '<dataFields count="21">' + DF.map(function (f) {
+      return '<dataField name="' + f[0] + '" fld="' + f[1] + '" baseField="0" baseItem="0" numFmtId="' + f[2] + '"/>';
+    }).join('') + '</dataFields>';
+    PF_NUM = (function () {
+      var s = '';
+      for (var i = 0; i < 13; i++) s += '<pivotField dataField="1" numFmtId="' + (i === DEZ_IDX ? '164' : '3') + '" showAll="0"/>';
+      s += '<pivotField dataField="1" numFmtId="3" showAll="0"/>'.repeat(2);
+      s += '<pivotField numFmtId="1" showAll="0"/>';
+      s += '<pivotField dataField="1" numFmtId="3" showAll="0"/>'.repeat(2);
+      s += '<pivotField numFmtId="1" showAll="0"/>';
+      s += '<pivotField dataField="1" dragToRow="0" dragToCol="0" dragToPage="0" showAll="0" defaultSubtotal="0"/>'.repeat(4);
+      return s;
+    }());
+    CALC = '<cacheField name="Campo1" numFmtId="0" formula="IFERROR(\' ' + ROT.tri26 + '\'/\' ' + ROT.tri25 + '\' -1,-9)" databaseField="0"/>'
+      + '<cacheField name="Campo2" numFmtId="0" formula="\' ' + ROT.tri26 + '\'-\' ' + ROT.tri25 + '\'" databaseField="0"/>'
+      + '<cacheField name="Campo3" numFmtId="0" formula="IFERROR(\' ' + ROT.ytd26 + '\'/\' ' + ROT.ytd25 + '\' -1,-9)" databaseField="0"/>'
+      + '<cacheField name="Campo4" numFmtId="0" formula="\' ' + ROT.ytd26 + '\'-\' ' + ROT.ytd25 + '\'" databaseField="0"/>';
+  }
+  setMeses(['mai/25','jun/25','jul/25','ago/25','set/25','out/25','nov/25','dez/25',
+            'jan/26','fev/26','mar/26','abr/26','mai/26']);
+
   var COLS = 'ABCDEFGHIJKLMNOPQRSTUV'.split('');
   var CAMPO = ['setor','cidade','brick','mercado','marca'];
   var NUMS = ['m0','m1','m2','m3','m4','m5','m6','m7','m8','m9','m10','m11','m12',
@@ -479,25 +577,7 @@ self.onmessage = function (ev) {
   var COND_PIVOT = _cf(1, [16, 20]) + _cf(2, [20, 16, 19, 15]) + _cf(3, [20, 16, 19, 15])
                  + _cf(4, [20, 16, 19, 15]) + _cf(5, [13, 14]) + _cf(6, [17, 18]);
 
-  var DF = [['mai/25',5,'3'],['jun/25',6,'3'],['jul/25',7,'3'],['ago/25',8,'3'],['set/25',9,'3'],
-            ['out/25',10,'3'],['nov/25',11,'3'],['dez/25',12,'164'],['jan/26',13,'3'],['fev/26',14,'3'],
-            ['mar/26',15,'3'],['abr/26',16,'3'],['mai/26',17,'3'],['TRI 25',18,'3'],['TRI 26',19,'3'],
-            ['GAP TRI',25,'3'],['Evol TRI Maio',24,'165'],['YTD 25',21,'3'],['YTD 26',22,'3'],
-            ['GAP YTD',27,'3'],['Evol. YTD',26,'165']];
-  var DATAFIELDS = '<dataFields count="21">' + DF.map(function (f) {
-    return '<dataField name="' + f[0] + '" fld="' + f[1] + '" baseField="0" baseItem="0" numFmtId="' + f[2] + '"/>';
-  }).join('') + '</dataFields>';
 
-  var PF_NUM = (function () {
-    var s = '';
-    for (var i = 0; i < 13; i++) s += '<pivotField dataField="1" numFmtId="' + (i === 7 ? '164' : '3') + '" showAll="0"/>';
-    s += '<pivotField dataField="1" numFmtId="3" showAll="0"/>'.repeat(2);
-    s += '<pivotField numFmtId="1" showAll="0"/>';
-    s += '<pivotField dataField="1" numFmtId="3" showAll="0"/>'.repeat(2);
-    s += '<pivotField numFmtId="1" showAll="0"/>';
-    s += '<pivotField dataField="1" dragToRow="0" dragToCol="0" dragToPage="0" showAll="0" defaultSubtotal="0"/>'.repeat(4);
-    return s;
-  }());
 
   function pivot_xml(nome, ordem, linhas, itens, sp0, ult) {
     var campos = [];
@@ -690,11 +770,6 @@ self.onmessage = function (ev) {
     + '<Override PartName="/xl/pivotCache/pivotCacheDefinition1.xml" ContentType="' + D + '.pivotCacheDefinition+xml"/>'
     + '<Override PartName="/xl/pivotCache/pivotCacheRecords1.xml" ContentType="' + D + '.pivotCacheRecords+xml"/>'
     + '</Types>';
-  var CALC = '<cacheField name="Campo1" numFmtId="0" formula="IFERROR(\' TRI 26\'/\' TRI 25\' -1,-9)" databaseField="0"/>'
-    + '<cacheField name="Campo2" numFmtId="0" formula="\' TRI 26\'-\' TRI 25\'" databaseField="0"/>'
-    + '<cacheField name="Campo3" numFmtId="0" formula="IFERROR(\' YTD 26\'/\' YTD 25\' -1,-9)" databaseField="0"/>'
-    + '<cacheField name="Campo4" numFmtId="0" formula="\' YTD 26\'-\' YTD 25\'" databaseField="0"/>';
-
   function colRef(i) {
     return i < 26 ? String.fromCharCode(65 + i)
                   : String.fromCharCode(64 + Math.floor(i / 26)) + String.fromCharCode(65 + (i % 26));
@@ -777,7 +852,7 @@ self.onmessage = function (ev) {
         if (v > mx) mx = v;
         if (!Number.isInteger(v)) inteiro = false;
       });
-      var fmt = (k === 'm7') ? '164' : ((k === 'evotri' || k === 'evoytd') ? '1' : '3');
+      var fmt = (k === 'm' + DEZ_IDX) ? '164' : ((k === 'evotri' || k === 'evoytd') ? '1' : '3');
       cf.push('<cacheField name="' + DADOS_HDR[5 + j] + '" numFmtId="' + fmt + '"><sharedItems containsSemiMixedTypes="0" '
             + 'containsString="0" containsNumber="1"' + (inteiro ? ' containsInteger="1"' : '')
             + ' minValue="' + n2s(mn) + '" maxValue="' + n2s(mx) + '"/></cacheField>');
@@ -826,12 +901,13 @@ self.onmessage = function (ev) {
     partes['xl/theme/theme1.xml'] = THEME;
 
     return {
-      nome: 'DDD_MAI26_' + setor.split(' - ')[0].trim() + '_' + primeiroNome(setor) + '.xlsx',
+      nome: 'DDD_' + TAG + '_' + setor.split(' - ')[0].trim() + '_' + primeiroNome(setor) + '.xlsx',
       partes: partes
     };
   }
 
-  return { init: init, gerarSetor: gerarSetor, chave: chave, MESES: MESES };
+  return { init: init, setMeses: setMeses, gerarSetor: gerarSetor, chave: chave,
+           meses: function () { return MESES.slice(); }, tag: function () { return TAG; } };
 }));
 </script>
 
@@ -878,11 +954,13 @@ self.onmessage = function (ev) {
       else if (m.tipo === 'erro') { barra.style.width = '0'; diz(m.msg, true); w.terminate(); }
       else if (m.tipo === 'pronto') {
         barra.style.width = '100%';
+        DDD.setMeses(m.meses, m.rot);
         base = { SS: m.SS, N: m.N, linhas: m.linhas,
                  gd: new Float64Array(m.gd), sIdx: new Int32Array(m.sIdx), nums: new Float64Array(m.nums) };
         indexar();
         diz(base.linhas.toLocaleString('pt-BR') + ' linhas lidas em '
-            + ((Date.now() - t0) / 1000).toFixed(1) + ' s, ' + base.setores.length + ' setores');
+            + ((Date.now() - t0) / 1000).toFixed(1) + ' s, ' + base.setores.length + ' setores, janela '
+            + m.meses[0] + ' a ' + m.meses[12]);
         montaLista();
         w.terminate();
       }
@@ -1005,7 +1083,7 @@ self.onmessage = function (ev) {
     } else if (nomes.length > 1) {
       log('compactando ' + nomes.length + ' arquivos');
       await new Promise(function (res) { setTimeout(res, 0); });
-      baixar('DDD_MAI26_setores.zip', fflate.zipSync(saida, { level: 0 }));
+      baixar('DDD_' + DDD.tag() + '_setores.zip', fflate.zipSync(saida, { level: 0 }));
     }
     log('concluido em ' + ((Date.now() - t0) / 1000).toFixed(1) + ' s'
         + (erros ? ', ' + erros + ' com erro' : ''));
